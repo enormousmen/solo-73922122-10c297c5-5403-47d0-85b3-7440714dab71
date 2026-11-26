@@ -33,6 +33,7 @@
   .badge.held { background:#581c87; color:#e9d5ff; }
   .badge.updated { background:#1e3a8a; color:#bfdbfe; }
   .badge.failed { background:#7f1d1d; color:#fecaca; }
+  .badge.invalid_update { background:#7c2d12; color:#fed7aa; }
   label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
   input, select { width:100%; padding:8px 10px; border-radius:8px;
                   border:1px solid var(--line); background:#0b1424;
@@ -90,6 +91,7 @@
       <label>偏置 b</label>
       <div class="v" id="bias" style="font-size:14px">-</div>
       <div class="note" id="held-note"></div>
+      <div class="note" id="action-note"></div>
     </div>
 
     <div class="panel">
@@ -124,6 +126,9 @@
       </div>
       <div class="btn-row">
         <button class="warn" onclick="demoOverflow()">一键演示：溢出 → 减半 → 迟到拒收 → 重试更新</button>
+      </div>
+      <div class="btn-row">
+        <button class="danger" onclick="demoInvalidUpdate()">演示：学习率过大 → SGD 提交被拒绝</button>
       </div>
       <div class="btn-row">
         <button class="secondary" onclick="resetAll()">重置全部状态</button>
@@ -186,6 +191,12 @@ async function loadDataset() {
   ).join("");
 }
 
+function fmt(v, digits=5) {
+  // 后端把可能为 inf/nan 的值序列化为字符串（"inf"/"-inf"/科学计数法）
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toFixed(digits) : String(v);
+}
+
 function render(s) {
   const badge = $("state");
   badge.textContent = s.state; badge.className = "badge " + s.state;
@@ -194,11 +205,15 @@ function render(s) {
   $("step").textContent = s.step;
   $("scale").textContent = Number(s.scale).toPrecision(6).replace(/\.?0+$/,"");
   $("lr").textContent = s.lr;
-  $("loss").textContent = s.loss.toFixed(5);
-  $("weights").textContent = s.weights.w.map(v=>v.toFixed(5)).join(" ，  ");
-  $("bias").textContent = s.bias.toFixed(5);
+  $("loss").textContent = Number.isFinite(s.loss) ? s.loss.toFixed(5) : String(s.loss);
+  $("weights").textContent = s.weights.w.map(v=>fmt(v)).join(" ，  ");
+  $("bias").textContent = fmt(s.weights.b);
   $("held-note").textContent = s.state === "held"
     ? `工作者 ${s.held_worker} 的尝试 ${s.attempt_no} 梯度暂扣中，等待放行；旧轮迟到结果将被拒收。` : "";
+  const act = s.last_action;
+  $("action-note").textContent = (act && act.type === "invalid_update")
+    ? `SGD 提交被拒绝：${act.reason}（${act.reason_code}）。权重、偏置、步数、倍数均未改变，未触发减半重算。`
+    : "";
   $("shard-note").textContent =
     `数据集共 ${s.dataset_size} 个样本：工作者 0 分得 ${s.shard_sizes[0]} 个，工作者 1 分得 ${s.shard_sizes[1]} 个（等量分片）。`;
 
@@ -214,7 +229,7 @@ function render(s) {
     keys.flatMap(a => Object.values(s.attempts[a]).map(r =>
       `<tr><td>${a}</td><td>工作者 ${r.worker_id}</td>`+
       `<td style="text-align:left">${r.grad_w.map(v=>v.toFixed(5)).join(", ")}, ${r.grad_b.toFixed(5)}</td>`+
-      `<td style="text-align:left">${r.scaled_w.map(v=>v.toFixed(2)).join(", ")}, ${r.scaled_b.toFixed(2)}</td>`+
+      `<td style="text-align:left">${[...r.scaled_w, r.scaled_b].map(v=>fmt(v,2)).join(", ")}</td>`+
       `<td><span class="${r.finite?'tag-ok':'tag-bad'}">${r.finite?'有限':'溢出/非有限'}</span></td></tr>`
     )).join("") + "</tbody></table>" : `<p class="note">暂无训练记录。</p>`;
 
@@ -240,6 +255,20 @@ async function suggestScale() {
   const r = await (await fetch("/api/diagnostic")).json();
   $("in-scale").value = r.suggested_scale.toFixed(1);
   toast(`建议缩放倍数 ${r.suggested_scale.toFixed(1)}：首轮必溢出，减半后重试有限。`);
+}
+
+// 学习率过大：SGD 候选状态有限性校验失败 → 本步拒绝提交，权重/步数不变
+async function demoInvalidUpdate() {
+  try {
+    $("in-lr").value = "1.79e308";
+    await setLr();
+    const s = await stepNow(null);
+    if (s.result.status === "invalid_update") {
+      toast(`SGD 提交被拒绝：${s.result.reason}。\n步数仍为 ${s.step}，`+
+            `权重 [${s.weights.w.map(v=>Number(v).toFixed(5)).join(", ")}]，`+
+            `偏置 ${Number(s.bias).toFixed(5)} 保持不变。`, false);
+    }
+  } catch (e) { /* 错误已通过 toast 展示 */ }
 }
 
 // 一键演示：首轮溢出 → 倍数减半 → 首轮梯度迟到被拒 → 放行重试梯度 → 成功更新

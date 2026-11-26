@@ -10,11 +10,14 @@
   5. 重试（第二轮）仍溢出：宣告本步失败，权重与步数保持不变。
   6. 可暂扣某一路首次算出的梯度；之后“迟到”的首轮梯度因轮次/尝试号过期，
      不能参与任何更新。
+  7. SGD 提交前校验候选状态（权重、偏置、各样本线性分数、平均 BCE 必须
+     全是 float64 有限值）；任一超限则整步拒绝、保留原状态并报告原因，
+     且不触发倍数减半重算。
 """
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -22,7 +25,10 @@ from .classifier import (
     FP16_MAX,
     bce_loss,
     build_dataset,
+    evaluate_candidate,
+    format_extended,
     scale_to_fp16,
+    sgd_candidate,
     shard_avg_gradient,
     unscale_fp16,
 )
@@ -41,13 +47,15 @@ class WorkerResult:
     finite: bool
 
     def to_dict(self) -> dict:
+        # FP16 溢出值是 inf/nan，直接 jsonify 会写出浏览器无法解析的
+        # Infinity/NaN 字面量，因此统一转成字符串表示。
         return {
             "worker_id": self.worker_id,
             "attempt_no": self.attempt_no,
             "grad_w": [float(v) for v in self.grad_w],
             "grad_b": float(self.grad_b),
-            "scaled_w": [float(v) for v in self.scaled_w],
-            "scaled_b": float(np.float64(self.scaled_b)),
+            "scaled_w": [format_extended(v) for v in self.scaled_w],
+            "scaled_b": format_extended(self.scaled_b),
             "finite": self.finite,
         }
 
@@ -166,8 +174,15 @@ class Trainer:
             )
         return results
 
-    def _apply_update(self, results: dict[int, WorkerResult]) -> None:
-        """两份同轮结果都有限：FP32 还原尺度 → 两路求平均 → 一次 SGD 更新。"""
+    def _apply_update(self, results: dict[int, WorkerResult]) -> str:
+        """两份同轮结果都有限：FP32 还原尺度 → 两路求平均 → 校验 → 一次 SGD 更新。
+
+        返回 "updated" 或 "invalid_update"。
+
+        SGD 提交是原子的：先把候选 w/b 与候选步数算出来，只有在
+        更新后的权重、偏置、全部样本的线性分数和平均 BCE 都是 float64
+        有限值时才一起写入；任何一项超限都保留原权重/偏置/步数并报告原因。
+        """
         avg_w = np.zeros(2, dtype=np.float64)
         avg_b = 0.0
         for r in results.values():
@@ -178,29 +193,60 @@ class Trainer:
         avg_b /= len(results)
 
         old_w, old_b = self.w.copy(), self.b
-        self.w = self.w - self.lr * avg_w
-        self.b = self.b - self.lr * avg_b
+        # 候选值用 Decimal 计算：lr·g 作为中间乘积即使超出 float64，
+        # 只要相减后的最终权重仍可表示，就能得到有限结果。
+        cand_w_dec, cand_b_dec = sgd_candidate(
+            old_w, old_b, self.lr, avg_w, avg_b)
+
+        check = evaluate_candidate(self.x, self.y, cand_w_dec, cand_b_dec)
+        if not check["ok"]:
+            # 失败详情里可能含超出 float64 范围的数值，统一转字符串后再进入 JSON
+            self.last_action = {
+                "type": "invalid_update",
+                "round_id": self.round_id,
+                "attempt_no": self.attempt_no,
+                "scale": self.scale,
+                "lr": self.lr,
+                "reason_code": check["reason_code"],
+                "reason": check["reason"],
+                "details": dict(check["details"]),
+                "step_unchanged": self.step,
+                "weights_unchanged": {"w": [float(v) for v in old_w],
+                                      "b": float(old_b)},
+            }
+            self._log("error",
+                      f"第 {self.round_id} 轮（尝试 {self.attempt_no}）SGD 提交被拒绝："
+                      f"{check['reason']}；保留原权重/偏置，步数仍为 {self.step}，"
+                      f"学习率 {self.lr:g} 与缩放倍数 {self.scale:g} 不变")
+            return "invalid_update"
+
+        # 全部有限 → 一次性提交权重、偏置与步数（float64）
+        self.w = np.asarray(check["w"], dtype=np.float64)
+        self.b = float(check["b"])
         self.step += 1
         self.last_action = {
             "type": "updated",
             "round_id": self.round_id,
             "attempt_no": self.attempt_no,
             "scale": self.scale,
+            "lr": self.lr,
             "avg_grad_w": [float(v) for v in avg_w],
             "avg_grad_b": float(avg_b),
             "old_weights": {"w": [float(v) for v in old_w], "b": float(old_b)},
             "new_weights": {"w": [float(v) for v in self.w], "b": float(self.b)},
+            "loss": check["loss"],
         }
         self._log("info",
                   f"第 {self.round_id} 轮（尝试 {self.attempt_no}）两路结果均有限，"
-                  f"FP32 还原并平均后完成 SGD 更新，步数={self.step}")
+                  f"FP32 还原并平均后完成 SGD 更新，步数={self.step}，"
+                  f"损失={check['loss']:.6g}")
+        return "updated"
 
     def _resolve_attempt(self, results: dict[int, WorkerResult]) -> str:
-        """判定一轮尝试的结果：update / overflow。"""
+        """判定一轮尝试的结果：update / overflow / invalid_update。"""
         overflow = [r.worker_id for r in results.values() if not r.finite]
         if not overflow:
-            self._apply_update(results)
-            return "updated"
+            return self._apply_update(results)
 
         # 任一路溢出 → 倍数减半
         old_scale = self.scale
@@ -263,10 +309,30 @@ class Trainer:
                 self.state = "idle"
                 return {"status": "updated", "round_id": self.round_id,
                         "attempt_no": attempt}
+            if outcome == "invalid_update":
+                # SGD 提交被拒：不触发减半重算，直接以失败结束本步
+                return self._fail_invalid_update()
             if attempt == 2:
                 return self._fail_step()
         # 理论上不可达
         raise RuntimeError("unreachable")
+
+    def _fail_invalid_update(self) -> dict:
+        """SGD 提交校验失败：不重试、不减半，权重/偏置/步数/倍数全部保留。"""
+        action = self.last_action or {}
+        self.state = "idle"
+        self.held_worker = None
+        return {
+            "status": "invalid_update",
+            "round_id": self.round_id,
+            "attempt_no": self.attempt_no,
+            "reason_code": action.get("reason_code"),
+            "reason": action.get("reason"),
+            "details": action.get("details", {}),
+            "step_unchanged": self.step,
+            "scale_unchanged": self.scale,
+            "lr": self.lr,
+        }
 
     def _fail_step(self) -> dict:
         self._log("error",
@@ -309,6 +375,9 @@ class Trainer:
                 self.held_worker = None
                 return {"status": "updated", "round_id": self.round_id,
                         "attempt_no": self.attempt_no, "late_rejected": False}
+            if outcome == "invalid_update":
+                # SGD 提交被拒：不触发减半重算，保留暂扣结果供查看
+                return self._fail_invalid_update() | {"late_rejected": False}
 
             # 溢出 → 减半后用原权重重算，无需等待被暂扣的一路
             if self.attempt_no == 2:

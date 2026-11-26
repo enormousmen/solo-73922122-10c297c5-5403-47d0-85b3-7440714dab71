@@ -69,6 +69,37 @@ class ApiSmokeTest(unittest.TestCase):
         self.assertEqual(failed["step"], 0)
         self.assertEqual(failed["weights"], state0["weights"])
 
+    def test_huge_lr_rejected_and_state_query_is_consistent(self):
+        """lr=1.79e308：提交被拒、步数不变、状态查询损失有限且一致。"""
+        state0 = self.get("/api/state")
+        self.post("/api/config/lr", {"lr": 1.79e308})
+        r = self.post("/api/train/step")
+        self.assertEqual(r["result"]["status"], "invalid_update")
+        self.assertTrue(r["result"]["reason"])
+        self.assertEqual(r["step"], 0)
+        self.assertEqual(r["weights"], state0["weights"])
+        self.assertEqual(r["scale"], state0["scale"])
+        self.assertTrue(r["loss"] == r["loss"])  # 不是 NaN
+        state = self.get("/api/state")
+        self.assertEqual(state["loss"], r["loss"])
+        # 调低学习率后可以继续训练
+        self.post("/api/config/lr", {"lr": 0.5})
+        ok = self.post("/api/train/step")
+        self.assertEqual(ok["result"]["status"], "updated")
+        self.assertEqual(ok["step"], 1)
+
+    def test_state_json_is_strict_after_fp16_overflow(self):
+        """FP16 溢出值的序列化不能让浏览器的 JSON.parse 失败。"""
+        import json
+        diag = self.get("/api/diagnostic")
+        self.post("/api/config/scale", {"scale": diag["suggested_scale"]})
+        self.post("/api/train/step", {"hold_worker": 0})
+        raw = self.client.get("/api/state").get_data(as_text=True)
+        parsed = json.loads(raw, parse_constant=lambda c: (_ for _ in ()).throw(
+            ValueError(f"non-standard {c}")))
+        scaled = parsed["attempts"]["1"]["0"]["scaled_w"]
+        self.assertTrue(all(isinstance(v, str) for v in scaled))
+
     def test_sync_steps_decrease_loss_and_reset(self):
         self.post("/api/config/scale", {"scale": 1.0})
         first = self.post("/api/train/step")

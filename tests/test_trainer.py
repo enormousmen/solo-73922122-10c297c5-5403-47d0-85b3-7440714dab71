@@ -1,10 +1,22 @@
 # -*- coding: utf-8 -*-
 """需求规则核对测试（标准库 unittest，运行：python -m unittest -v）。"""
+import decimal
 import unittest
+from decimal import Decimal
 
 import numpy as np
 
-from app.classifier import FP16_MAX, build_dataset, scale_to_fp16, shard_avg_gradient
+from app.classifier import (
+    FLOAT64_MAX,
+    FP16_MAX,
+    bce_loss,
+    build_dataset,
+    evaluate_candidate,
+    format_extended,
+    scale_to_fp16,
+    sgd_candidate,
+    shard_avg_gradient,
+)
 from app.trainer import Trainer
 
 
@@ -197,6 +209,154 @@ class TestWorkerGradient(unittest.TestCase):
             self.assertEqual(gw.shape, (2,))
             self.assertTrue(np.isfinite(gw).all())
             self.assertTrue(np.isfinite(gb))
+
+
+class TestFiniteSGDCommit(unittest.TestCase):
+    """学习率极大时 SGD 提交必须是“全有限才提交”的原子操作。"""
+
+    HUGE_LR = 1.79e308
+
+    def _assert_state_untouched(self, t, w0, b0, s0, scale0):
+        np.testing.assert_array_equal(t.w, w0)
+        self.assertEqual(t.b, b0)
+        self.assertEqual(t.step, s0)
+        self.assertEqual(t.scale, scale0)
+        self.assertEqual(t.state, "idle")
+
+    def test_huge_lr_sync_rejects_and_keeps_everything(self):
+        t = Trainer(init_scale=1.0)
+        t.set_lr(self.HUGE_LR)
+        w0, b0, s0, scale0 = t.w.copy(), t.b, t.step, t.scale
+        loss0 = t.snapshot()["loss"]
+        r = t.begin_step(hold_worker=None)
+        self.assertEqual(r["status"], "invalid_update")
+        self.assertEqual(r["reason_code"], "linear_scores")
+        self.assertTrue(r["reason"])
+        self._assert_state_untouched(t, w0, b0, s0, scale0)
+        # 状态查询给出同一个（有限的）损失，不是 NaN
+        self.assertTrue(np.isfinite(t.snapshot()["loss"]))
+        self.assertEqual(t.snapshot()["loss"], loss0)
+
+    def test_huge_lr_held_release_rejects(self):
+        t = Trainer(init_scale=1.0)
+        t.set_lr(self.HUGE_LR)
+        w0, b0, s0, scale0 = t.w.copy(), t.b, t.step, t.scale
+        held = t.begin_step(hold_worker=0)
+        self.assertEqual(held["status"], "held")
+        r = t.release()
+        self.assertEqual(r["status"], "invalid_update")
+        self.assertFalse(r["late_rejected"])
+        self._assert_state_untouched(t, w0, b0, s0, scale0)
+        self.assertEqual(t.held_worker, None)
+
+    def test_rejection_does_not_halve_scale(self):
+        """SGD 校验失败不属于 FP16 溢出，不触发减半重算。"""
+        t = Trainer(init_scale=1.0)
+        t.set_lr(self.HUGE_LR)
+        t.begin_step(hold_worker=None)
+        self.assertEqual(t.scale, 1.0)
+        self.assertEqual(t.attempt_no, 1)
+        # 只尝试过一轮，没有减半重试
+        self.assertEqual(list(t.attempts), [1])
+        # 已因 FP16 溢出减半的倍数继续生效
+        t2 = Trainer(init_scale=1.0)
+        diag = t2.diagnostic()
+        g_max = max(v["max_abs"] for v in diag["workers"].values())
+        scale = 1.5 * FP16_MAX / g_max
+        t2.set_scale(scale)
+        with np.errstate(over="ignore"):
+            t2.begin_step(hold_worker=None)
+        halved = t2.scale
+        self.assertAlmostEqual(halved, scale / 2)
+        t2.set_lr(self.HUGE_LR)
+        r = t2.begin_step(hold_worker=None)
+        self.assertEqual(r["status"], "invalid_update")
+        self.assertEqual(t2.scale, halved)
+
+    def test_snapshot_loss_matches_committed_loss(self):
+        t = Trainer(init_scale=1.0, lr=0.3)
+        t.begin_step(hold_worker=None)
+        self.assertEqual(t.snapshot()["loss"], t.last_action["loss"])
+        # 与直接算 BCE 一致
+        self.assertAlmostEqual(t.snapshot()["loss"],
+                               bce_loss(t.x, t.y, t.w, t.b), places=12)
+
+    def test_intermediate_product_overflow_still_commits(self):
+        """点积中间乘积在 float64 溢出，但最终线性分数可表示 → 应提交有限结果。"""
+        x = np.array([[1e200, 1e200]])
+        y = np.array([0.0])
+        w = np.array([1e200, -1e200])
+        with np.errstate(over="ignore", invalid="ignore"):
+            self.assertFalse(np.isfinite(x @ w + 0.0).all())  # 朴素 float64 会溢出
+        r = evaluate_candidate(x, y, w, 0.0)
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(np.isfinite(r["loss"]))
+
+    def test_sgd_product_overflow_but_finite_candidate_commits(self):
+        """lr·g 中间乘积在 float64 溢出，但 w − lr·g 可表示 → 应提交有限结果。"""
+        from app.classifier import sgd_candidate
+
+        lr, avg_w = 1.79e308, -1.12
+        with np.errstate(over="ignore"):
+            self.assertFalse(np.isfinite(lr * avg_w))  # float64 乘积已溢出
+        # 旧权重 -5e307 抵消后候选权重为 1.5e308，仍可表示
+        cand_w, cand_b = sgd_candidate(np.array([-5e307]), 0.0, lr,
+                                       np.array([avg_w]), 0.0)
+        cand = float(cand_w[0])
+        self.assertTrue(np.isfinite(cand))
+        self.assertGreater(cand, 1.4e308)
+        self.assertEqual(cand_b, Decimal(0))
+        # 该候选状态可提交（权重/分数/损失均有限）
+        self.assertTrue(evaluate_candidate(np.array([[1e-300]]), np.array([0.0]),
+                                           cand_w, cand_b)["ok"])
+
+        # 取消抵消：lr·g 溢出后候选值也超限 → 校验拒绝并报告 weights
+        cand_w2, cand_b2 = sgd_candidate(np.array([5e307]), 0.0, lr,
+                                         np.array([avg_w]), 0.0)
+        self.assertGreater(abs(float(cand_w2[0])), FLOAT64_MAX)
+        r = evaluate_candidate(np.array([[1e-300]]), np.array([0.0]),
+                               cand_w2, cand_b2)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["reason_code"], "weights")
+
+    def test_score_overflow_but_finite_candidate_commits(self):
+        """乘积/求和溢出但最终线性分数与损失可表示 → 提交有限结果。"""
+        x = np.array([[1.0], [1.0]])
+        y = np.array([1.0, 1.0])
+        w = np.array([-1.7e308])  # z=-1.7e308, loss≈1.7e308
+        with np.errstate(over="ignore"):
+            z = x @ w
+            terms = np.maximum(z, 0.0) - z * y + np.log1p(np.exp(-np.abs(z)))
+            self.assertFalse(np.isfinite(terms.sum()))  # float64 求和溢出
+        r = evaluate_candidate(x, y, w, 0.0)
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(np.isfinite(r["loss"]))
+        self.assertLessEqual(r["loss"], FLOAT64_MAX)
+        # 状态查询使用同一算法，损失一致
+        self.assertEqual(bce_loss(x, y, w, 0.0), r["loss"])
+
+    def test_final_value_over_limit_reports_reason(self):
+        """权重本身超出 float64：报告权重原因，并保留原状态。"""
+        r = evaluate_candidate(np.array([[1.0]]), np.array([0.0]),
+                               np.array([np.inf]), 0.0)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["reason_code"], "weights")
+        self.assertIn("float64", r["reason"])
+        # 失败详情里不含非有限浮点数，可安全序列化为 JSON
+        import json
+        json.dumps(r, allow_nan=False)
+
+    def test_huge_lr_returns_to_normal_after_lowering(self):
+        t = Trainer(init_scale=1.0)
+        t.set_lr(self.HUGE_LR)
+        self.assertEqual(t.begin_step(hold_worker=None)["status"],
+                         "invalid_update")
+        t.set_lr(0.5)
+        r = t.begin_step(hold_worker=None)
+        self.assertEqual(r["status"], "updated")
+        self.assertEqual(t.step, 1)
+        self.assertTrue(np.isfinite(t.w).all())
+        self.assertTrue(np.isfinite(t.snapshot()["loss"]))
 
 
 if __name__ == "__main__":
